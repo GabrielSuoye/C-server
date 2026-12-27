@@ -1,32 +1,16 @@
 #include <asm-generic/socket.h>
+#include <limits.h>
+#include <linux/limits.h>
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-/*
-======== OLD IMPLEMENTATION ==========
-char *content_type(char *filename) {
-  char *dot = strrchr(filename, '.');
-  if (dot == NULL)
-    return "text/plain";
-  if (strcmp(dot, ".html") == 0)
-    return "text/html";
-  if (strcmp(dot, ".css") == 0)
-    return "text/css";
-  if (strcmp(dot, ".png") == 0)
-    return "image/png";
-  if (strcmp(dot, ".jpg") == 0)
-    return "image/jpg";
-  if (strcmp(dot, ".jpeg") == 0)
-    return "image/jpeg";
-  return "text/plain";
-}
-*/
-
+// MIME Handling block
 const char *content_type(const char *filename) {
   const char *dot = strrchr(filename, '.');
   if (dot == NULL) {
@@ -54,6 +38,7 @@ const char *content_type(const char *filename) {
   return "application/octet-stream";
 }
 
+// Main Server(TCP) Logic
 int main(void) {
   int server = socket(AF_INET, SOCK_STREAM, 0);
   if (server < 0) {
@@ -103,22 +88,79 @@ int main(void) {
       continue;
     }
 
-    if (strstr(path, "..") != NULL) {
-      const char *forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: "
-                              "9\r\nConnection: close\r\n\r\nForbidden";
-      write(client, forbidden, strlen(forbidden));
+    // Path Traversal & Symlink Bypass Protection
+    char root_dir[PATH_MAX];
+    if (realpath("www", root_dir) == NULL) {
+      perror("realpath www");
       close(client);
       continue;
     }
 
-    char filepath[512];
-    if (strcmp(path, "/") == 0) {
-      snprintf(filepath, sizeof(filepath), "www/index.html");
-    } else {
-      snprintf(filepath, sizeof(filepath), "www%s", path);
+    if (path[0] != '/') {
+      const char *bad_req = "HTTP/1.1 400 Bad Request\r\n"
+                            "Content-Length: 11\r\n"
+                            "Connection: close\r\n\r\nBad Request";
+      write(client, bad_req, strlen(bad_req));
+      close(client);
+      continue;
     }
 
-    FILE *file = fopen(filepath, "rb");
+    char raw_path[PATH_MAX];
+    int written;
+    if (strcmp(path, "/") == 0) {
+      written = snprintf(raw_path, sizeof(raw_path), "%s/index.html", root_dir);
+    } else {
+      written = snprintf(raw_path, sizeof(raw_path), "%s%s", root_dir, path);
+    }
+
+    if (written < 0 || (size_t)written >= sizeof(raw_path)) {
+      const char *too_long = "HTTP/1.1 414 URI Too Long\r\n"
+                             "Content-Length: 12\r\n"
+                             "Connection: close\r\n\r\nURI Too Long";
+      write(client, too_long, strlen(too_long));
+      close(client);
+      continue;
+    }
+
+    char resolved_path[PATH_MAX];
+    if (realpath(raw_path, resolved_path) == NULL) {
+      const char *not_found = "HTTP/1.1 404 Not Found\r\n"
+                              "Content-Type: text/html\r\n"
+                              "Content-Length: 22\r\n"
+                              "Connection: close\r\n\r\n"
+                              "<h1>404 Not Found</h1>";
+      write(client, not_found, strlen(not_found));
+      printf("%s %s (fd %d) -> 404\n", method, path, client);
+      close(client);
+      continue;
+    }
+
+    size_t root_len = strlen(root_dir);
+    if (strncmp(resolved_path, root_dir, root_len) != 0 ||
+        resolved_path[root_len] != '/') {
+      const char *forbidden = "HTTP/1.1 403 Forbidden\r\n"
+                              "Content-Length: 9\r\n"
+                              "Connection: close\r\n\r\nForbidden";
+      write(client, forbidden, strlen(forbidden));
+      printf("%s %s (fd %d) -> 403\n", method, path, client);
+      close(client);
+      continue;
+    }
+
+    struct stat st;
+    if (stat(resolved_path, &st) < 0 || !S_ISREG(st.st_mode)) {
+      const char *forbidden = "HTTP/1.1 403 Forbidden\r\n"
+                              "Content-Length: 9\r\n"
+                              "Connection: close\r\n\r\nForbidden";
+      write(client, forbidden, strlen(forbidden));
+      printf("%s %s (fd %d) -> 403\n", method, path, client);
+      close(client);
+      continue;
+    }
+
+    // Finally Read Files :)
+    FILE *file = fopen(resolved_path, "rb");
+
     if (file == NULL) {
       const char *not_found = "HTTP/1.1 404 Not Found\r\n"
                               "Content-Type: text/html\r\n"
@@ -137,7 +179,7 @@ int main(void) {
                "Content-Type: %s\r\n"
                "Content-Length: %ld\r\n"
                "Connection: close\r\n\r\n",
-               content_type(filepath), filesize);
+               content_type(resolved_path), filesize);
       write(client, header, strlen(header));
 
       char file_buf[4096];
@@ -148,21 +190,7 @@ int main(void) {
       fclose(file);
     }
 
-    printf("%s %s\n", method, path);
-
-    const char *body = "<h1>Welcome to my server.</h1>\n";
-    char response[1024];
-    snprintf(response, sizeof(response),
-             "HTTP/1.1 200 OK\r\n"
-             "Content-Type: text/html\r\n"
-             "Content-Length: %zu\r\n"
-             "Connection: close\r\n"
-             "\r\n"
-             "%s",
-             strlen(body), body);
-
-    printf("client fd %d\n", client);
-    write(client, response, strlen(response));
+    printf("%s %s (fd %d)\n", method, path, client);
     close(client);
   }
 

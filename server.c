@@ -1,13 +1,17 @@
+#include <asm-generic/errno-base.h>
 #include <asm-generic/socket.h>
+#include <errno.h>
 #include <limits.h>
 #include <linux/limits.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 // MIME Handling block
@@ -38,8 +42,27 @@ const char *content_type(const char *filename) {
   return "application/octet-stream";
 }
 
+ssize_t write_all(int fd, const void *buf, size_t count) {
+  size_t total_written = 0;
+  const char *ptr = (const char *)buf;
+
+  while (total_written < count) {
+    ssize_t n = write(fd, ptr + total_written, count - total_written);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    total_written += (size_t)n;
+  }
+  return (ssize_t)total_written;
+}
+
 // Main Server(TCP) Logic
 int main(void) {
+  signal(SIGPIPE, SIG_IGN);
+
   int server = socket(AF_INET, SOCK_STREAM, 0);
   if (server < 0) {
     perror("socket");
@@ -88,6 +111,18 @@ int main(void) {
       continue;
     }
 
+    int is_head = (strcmp(method, "HEAD") == 0);
+    if (strcmp(method, "GET") != 0 && !is_head) {
+      const char *not_allowed = "HTTP/1.1 405 Method Not Allowed\r\n"
+                                "Allow: GET, HEAD\r\n"
+                                "Content-Length: 18\r\n"
+                                "Connection: close\r\n\r\nMethod Not Allowed";
+      write_all(client, not_allowed, strlen(not_allowed));
+      printf("%s %s (fd %d) -> 405\n", method, path, client);
+      close(client);
+      continue;
+    }
+
     // Path Traversal & Symlink Bypass Protection
     char root_dir[PATH_MAX];
     if (realpath("www", root_dir) == NULL) {
@@ -100,7 +135,7 @@ int main(void) {
       const char *bad_req = "HTTP/1.1 400 Bad Request\r\n"
                             "Content-Length: 11\r\n"
                             "Connection: close\r\n\r\nBad Request";
-      write(client, bad_req, strlen(bad_req));
+      write_all(client, bad_req, strlen(bad_req));
       close(client);
       continue;
     }
@@ -117,7 +152,7 @@ int main(void) {
       const char *too_long = "HTTP/1.1 414 URI Too Long\r\n"
                              "Content-Length: 12\r\n"
                              "Connection: close\r\n\r\nURI Too Long";
-      write(client, too_long, strlen(too_long));
+      write_all(client, too_long, strlen(too_long));
       close(client);
       continue;
     }
@@ -129,7 +164,7 @@ int main(void) {
                               "Content-Length: 22\r\n"
                               "Connection: close\r\n\r\n"
                               "<h1>404 Not Found</h1>";
-      write(client, not_found, strlen(not_found));
+      write_all(client, not_found, strlen(not_found));
       printf("%s %s (fd %d) -> 404\n", method, path, client);
       close(client);
       continue;
@@ -141,7 +176,7 @@ int main(void) {
       const char *forbidden = "HTTP/1.1 403 Forbidden\r\n"
                               "Content-Length: 9\r\n"
                               "Connection: close\r\n\r\nForbidden";
-      write(client, forbidden, strlen(forbidden));
+      write_all(client, forbidden, strlen(forbidden));
       printf("%s %s (fd %d) -> 403\n", method, path, client);
       close(client);
       continue;
@@ -152,7 +187,7 @@ int main(void) {
       const char *forbidden = "HTTP/1.1 403 Forbidden\r\n"
                               "Content-Length: 9\r\n"
                               "Connection: close\r\n\r\nForbidden";
-      write(client, forbidden, strlen(forbidden));
+      write_all(client, forbidden, strlen(forbidden));
       printf("%s %s (fd %d) -> 403\n", method, path, client);
       close(client);
       continue;
@@ -167,7 +202,7 @@ int main(void) {
                               "Content-Length: 22\r\n"
                               "Connection: close\r\n\r\n"
                               "<h1>404 Not Found</h1>";
-      write(client, not_found, strlen(not_found));
+      write_all(client, not_found, strlen(not_found));
     } else {
       fseek(file, 0, SEEK_END);
       long filesize = ftell(file);
@@ -180,12 +215,16 @@ int main(void) {
                "Content-Length: %ld\r\n"
                "Connection: close\r\n\r\n",
                content_type(resolved_path), filesize);
-      write(client, header, strlen(header));
+      write_all(client, header, strlen(header));
 
-      char file_buf[4096];
-      size_t bytes_read;
-      while ((bytes_read = fread(file_buf, 1, sizeof(file_buf), file)) > 0) {
-        write(client, file_buf, bytes_read);
+      if (!is_head) {
+        char file_buf[4096];
+        size_t bytes_read;
+        while ((bytes_read = fread(file_buf, 1, sizeof(file_buf), file)) > 0) {
+          if (write_all(client, file_buf, bytes_read) < 0) {
+            break;
+          }
+        }
       }
       fclose(file);
     }
